@@ -76,6 +76,37 @@ export async function walletContext(browser, account, options = {}) {
   return context;
 }
 
+/**
+ * Chế độ quay video demo: MỘT context / MỘT cửa sổ cho mọi vai.
+ * Ví đọc tài khoản từ localStorage("__e2eAccount") mỗi lần tải trang (rỗng = khách chưa có ví),
+ * kèm nhãn "bước · vai" ở góc màn hình từ localStorage("__e2eCaption").
+ */
+export async function demoContext(browser, options = {}) {
+  const context = await browser.newContext({ permissions: ["clipboard-read", "clipboard-write"], ...options });
+  await context.addInitScript({
+    content: `(() => {
+      let account = null, caption = null;
+      try { account = localStorage.getItem("__e2eAccount"); caption = localStorage.getItem("__e2eCaption"); } catch { return; }
+      if (caption) addEventListener("DOMContentLoaded", () => {
+        const d = document.createElement("div");
+        d.id = "__e2e-caption";
+        // Chữ hiển thị qua CSS ::after → không làm nhiễu getByText của test
+        d.setAttribute("aria-hidden", "true");
+        d.dataset.caption = caption;
+        const st = document.createElement("style");
+        st.textContent = "#__e2e-caption::after{content:attr(data-caption)}";
+        document.head.appendChild(st);
+        d.style.cssText = "position:fixed;left:16px;bottom:16px;z-index:2147483647;pointer-events:none;" +
+          "background:rgba(6,182,212,.92);color:#020617;font:600 14px/1.4 'Be Vietnam Pro',system-ui,sans-serif;" +
+          "padding:8px 14px;border-radius:10px;box-shadow:0 4px 18px rgba(0,0,0,.45);max-width:60vw";
+        document.body.appendChild(d);
+      });
+      if (account) (${installWallet.toString()})({ account, rpcUrl: ${JSON.stringify(RPC_URL)} });
+    })();`,
+  });
+  return context;
+}
+
 /** Gọi RPC từ phía test (đọc số dư, gửi giao dịch dọn dẹp…) */
 export async function rpc(method, params = []) {
   const res = await fetch(RPC_URL, {

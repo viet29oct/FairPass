@@ -113,7 +113,7 @@ function QrBody({ ticket }) {
   const copy = async () => {
     if (!qr || !(await copyText(qr.payload))) return;
     setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    setTimeout(() => setCopied(false), 2500);
   };
 
   const active = phase === "active";
