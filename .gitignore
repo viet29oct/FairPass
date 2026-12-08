@@ -28,6 +28,7 @@ backend/uploads/
 frontend/e2e/report/
 frontend/e2e/test-results/
 frontend/e2e/screenshots/
+frontend/e2e/video/
 
 # Frontend build
 frontend/dist/
