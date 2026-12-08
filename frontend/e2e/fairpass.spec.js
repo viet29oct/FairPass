@@ -7,7 +7,21 @@ import { test, expect } from "@playwright/test";
 import { Interface, formatEther } from "ethers";
 import abi from "../src/contracts/EventTicketNFT.abi.json" with { type: "json" };
 import addresses from "../src/contracts/addresses.json" with { type: "json" };
-import { ACCOUNTS, rpc, walletContext } from "./wallet.js";
+import { ACCOUNTS, rpc, walletContext, demoContext } from "./wallet.js";
+
+/** DEMO_VIDEO=1 → mọi vai dùng chung 1 cửa sổ và quay thành 1 file video (e2e/video/) */
+const DEMO_VIDEO = !!process.env.DEMO_VIDEO;
+const VIDEO_DIR = "e2e/video";
+const ROLE_LABEL = {
+  guest: "Khách chưa có ví",
+  admin: "Quản trị viên",
+  organizer: "Ban tổ chức",
+  staff: "Staff soát vé",
+  buyer1: "Khách A",
+  buyer2: "Khách B",
+  buyer3: "Khách C",
+  outsider: "Ví mới",
+};
 
 test.describe.configure({ mode: "serial" });
 
@@ -43,6 +57,17 @@ const balanceOf = async (addr) => BigInt(await rpc("eth_getBalance", [addr, "lat
 const isPaused = async () =>
   iface.decodeFunctionResult("paused", await rpc("eth_call", [{ to: CONTRACT, data: iface.encodeFunctionData("paused") }, "latest"]))[0];
 
+/** Chờ indexer bắt kịp chain (UI đọc dữ liệu từ backend, indexer quét mỗi ~3s) */
+async function synced() {
+  const head = parseInt(await rpc("eth_blockNumber"), 16);
+  await expect
+    .poll(async () => (await fetch("http://localhost:4000/api/health").then((r) => r.json())).indexer?.lastBlock ?? -1, {
+      timeout: 30_000,
+      intervals: [500],
+    })
+    .toBeGreaterThanOrEqual(head);
+}
+
 function watch(page, role) {
   page.on("pageerror", (e) => pageErrors.push(`[${role}] ${e.message}`));
   page.on("console", (m) => {
@@ -77,9 +102,48 @@ async function createEvent(page, { name, start, maxPerWallet = "2" }) {
 
 // ───────────────────────── setup ─────────────────────────
 
+/** Chế độ video: đổi ví sang vai `role` (có hiệu lực từ lần tải trang kế tiếp) */
+async function useRole(page, role) {
+  const acct = ACCOUNTS[role] ? ACCOUNTS[role].toLowerCase() : "";
+  const who = acct ? ` (${acct.slice(0, 6)}…${acct.slice(-4)})` : "";
+  const caption = `Bước ${test.info().title} — Vai: ${ROLE_LABEL[role]}${who}`;
+  if (!page.url().startsWith("http")) await page.goto("/");
+  await page.evaluate(
+    ([a, c]) => {
+      if (a) localStorage.setItem("__e2eAccount", a);
+      else localStorage.removeItem("__e2eAccount");
+      localStorage.setItem("__e2eCaption", c);
+    },
+    [acct, caption]
+  );
+}
+
+/** Bọc page dùng chung: goto/reload tự đổi sang ví của vai tương ứng */
+function rolePage(page, role) {
+  return new Proxy(page, {
+    get(target, prop) {
+      if (prop === "goto" || prop === "reload")
+        return async (...args) => {
+          await useRole(target, role);
+          return target[prop](...args);
+        };
+      const v = Reflect.get(target, prop, target);
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  });
+}
+
 test.beforeAll(async ({ browser }) => {
   const health = await fetch("http://localhost:4000/api/health").then((r) => r.json());
   expect(health.ok, "Backend phải đang chạy").toBe(true);
+  if (DEMO_VIDEO) {
+    const size = { width: 1366, height: 860 };
+    ctx.demo = await demoContext(browser, { viewport: size, recordVideo: { dir: VIDEO_DIR, size } });
+    const page = watch(await ctx.demo.newPage(), "demo");
+    for (const role of Object.keys(ROLE_LABEL)) pages[role] = rolePage(page, role);
+    s.videoPage = page;
+    return;
+  }
   for (const [role, addr] of Object.entries(ACCOUNTS)) {
     ctx[role] = await walletContext(browser, addr);
     pages[role] = watch(await ctx[role].newPage(), role);
@@ -94,6 +158,12 @@ test.afterAll(async () => {
     await rpc("eth_sendTransaction", [{ from: ACCOUNTS.admin, to: CONTRACT, data: iface.encodeFunctionData("unpause") }]);
   }
   for (const c of Object.values(ctx)) await c.close();
+  if (s.videoPage) {
+    const out = `${VIDEO_DIR}/FairPass-demo.webm`;
+    await s.videoPage.video().saveAs(out);
+    await s.videoPage.video().delete();
+    console.log(`🎬 Video demo: frontend/${out}`);
+  }
 });
 
 // ───────────────────────── kịch bản ─────────────────────────
@@ -105,6 +175,7 @@ test("0. Trang chủ — khách chưa có ví", async () => {
   await expect(page.getByText("Xác thực on-chain")).toBeVisible();
   await expect(page.getByRole("link", { name: /Đêm nhạc FairPass 2026/ }).first()).toBeVisible();
   await expect(page.getByRole("link", { name: "Cài MetaMask" })).toBeVisible();
+  await synced();
   await page.goto("/my-tickets");
   await expect(page.getByText("Cần ví MetaMask")).toBeVisible();
   await page.goto("/").then(() => page.screenshot({ path: `${SHOTS}/00-home.png` }));
@@ -175,6 +246,7 @@ test("3. Khách mua vé + giới hạn vé/ví", async () => {
   await expect(toast(page, "Mua vé thành công")).toBeVisible();
   await expect(page.getByText("Bạn đã đạt giới hạn 2 vé/ví")).toBeVisible();
 
+  await synced();
   await page.goto("/my-tickets");
   const cards = page.getByRole("article").filter({ hasText: EVENT_A });
   await expect(cards).toHaveCount(2);
@@ -189,6 +261,7 @@ test("3. Khách mua vé + giới hạn vé/ví", async () => {
 
 test("4. Bán lại — chặn vượt giá trần, rao 110%", async () => {
   const page = pages.buyer1;
+  await synced();
   await page.goto("/my-tickets");
   await page.getByRole("article").filter({ hasText: EVENT_A }).first().getByRole("button", { name: "Bán lại" }).click();
   const dialog = page.getByRole("dialog");
@@ -207,6 +280,7 @@ test("4. Bán lại — chặn vượt giá trần, rao 110%", async () => {
 test("5. Chợ bán lại — ví khác mua lại, tiền về người bán", async () => {
   const page = pages.buyer2;
   const sellerBefore = await balanceOf(ACCOUNTS.buyer1);
+  await synced();
   await page.goto(`/marketplace?eventId=${s.eventA}`);
   await expect(page.getByText("0,011 ETH").first()).toBeVisible();
   await page.screenshot({ path: `${SHOTS}/05-marketplace.png` });
@@ -215,12 +289,14 @@ test("5. Chợ bán lại — ví khác mua lại, tiền về người bán", a
   const sellerAfter = await balanceOf(ACCOUNTS.buyer1);
   expect(sellerAfter - sellerBefore).toBe(11_000_000_000_000_000n); // 0.011 ETH đi thẳng tới người bán
 
+  await synced();
   await page.goto("/my-tickets");
   await expect(page.getByRole("article").filter({ hasText: EVENT_A })).toHaveCount(1);
 });
 
 test("6. QR động — ký, đếm ngược, sao chép mã kiểm tra", async () => {
   const page = pages.buyer2;
+  await synced();
   await page.goto("/my-tickets");
   await page.getByRole("article").filter({ hasText: EVENT_A }).getByRole("button", { name: "Hiện QR" }).click();
   const dialog = page.getByRole("dialog");
@@ -231,9 +307,12 @@ test("6. QR động — ký, đếm ngược, sao chép mã kiểm tra", async (
   await page.screenshot({ path: `${SHOTS}/06-qr-modal.png` });
 
   await dialog.getByRole("button", { name: "Sao chép mã kiểm tra" }).click();
-  await expect(dialog.getByText("Đã chép mã kiểm tra")).toBeVisible();
+  // Dòng "Đã chép…" chỉ hiện ~2,5s (dễ lỡ khi chạy SLOWMO) → kiểm tra thẳng nội dung clipboard
+  await expect
+    .poll(() => page.evaluate(() => navigator.clipboard.readText()), { timeout: 10_000 })
+    .toMatch(/^FP1\.31337\.\d+\.\d+\.0x[0-9a-f]{130}$/);
   s.code = await page.evaluate(() => navigator.clipboard.readText());
-  expect(s.code).toMatch(/^FP1\.31337\.\d+\.\d+\.0x[0-9a-f]{130}$/);
+  await page.waitForTimeout(1500); // để video thấy dấu ✓ "Đã chép mã kiểm tra"
   await page.keyboard.press("Escape");
 });
 
@@ -286,6 +365,7 @@ test("8. Soát vé — các trường hợp bị từ chối", async () => {
 
 test("9. Vé đã soát có con dấu ĐÃ SOÁT", async () => {
   const page = pages.buyer2;
+  await synced();
   await page.goto("/my-tickets");
   await page.getByRole("tab", { name: "Tất cả" }).click();
   const card = page.getByRole("article").filter({ hasText: EVENT_A });
@@ -313,6 +393,7 @@ test("10. Huỷ sự kiện → người giữ vé tự hoàn tiền (burn vé)"
   await confirm.click();
   await expect(toast(org, "Đã huỷ")).toBeVisible();
 
+  await synced();
   await buyer.goto("/my-tickets");
   const card = buyer.getByRole("article").filter({ hasText: EVENT_B });
   await expect(card.getByText("Sự kiện bị huỷ")).toBeVisible();
@@ -337,6 +418,7 @@ test("11. Dừng khẩn cấp — chặn mua vé, banner cảnh báo", async () 
   await expect(errorToast(buyer, "Hệ thống đang tạm dừng khẩn cấp")).toBeVisible();
   await buyer.screenshot({ path: `${SHOTS}/11-paused.png` });
 
+  await admin.goto("/admin"); // quay lại màn hình admin (chế độ video dùng chung 1 cửa sổ)
   await admin.getByRole("button", { name: "Mở lại hệ thống" }).click();
   await expect(toast(admin, "Đã mở lại")).toBeVisible();
   expect(await isPaused()).toBe(false);
@@ -360,8 +442,11 @@ test("12. Ví không đủ ETH — báo rõ + nạp ETH test", async () => {
 test("13. Rút doanh thu sau giờ diễn (escrow)", async () => {
   const page = pages.organizer;
   await page.goto(`/organizer/events/${s.eventA}`);
-  await expect(page.getByRole("button", { name: /^Rút / })).toBeDisabled();
-  await expect(page.getByText(/Mở khoá lúc/)).toBeVisible();
+  // Chạy chậm (SLOWMO) có thể tới đây khi sự kiện đã bắt đầu → chỉ kiểm tra "đang khoá" nếu còn sớm
+  if (Date.now() < s.startA.getTime() - 15_000) {
+    await expect(page.getByRole("button", { name: /^Rút / })).toBeDisabled();
+    await expect(page.getByText(/Mở khoá lúc/)).toBeVisible();
+  }
 
   const wait = s.startA.getTime() - Date.now() + 5_000;
   if (wait > 0) await page.waitForTimeout(wait);

@@ -16,6 +16,8 @@ export default defineConfig({
     baseURL: process.env.E2E_BASE_URL || "http://localhost:5173",
     channel: "chrome", // dùng Chrome cài sẵn trên máy
     headless: process.env.HEADED ? false : true,
+    // SLOWMO=500 → mỗi thao tác chậm lại 500ms, dễ theo dõi khi quay video demo
+    launchOptions: { slowMo: Number(process.env.SLOWMO || 0) },
     viewport: { width: 1366, height: 860 },
     locale: "vi-VN",
     screenshot: "only-on-failure",
